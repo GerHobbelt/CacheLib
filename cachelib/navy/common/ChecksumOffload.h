@@ -16,28 +16,60 @@
 
 #pragma once
 
-#include <folly/Function.h>
+#include <folly/Range.h>
 
+#include <array>
+#include <magic_enum/magic_enum.hpp>
+
+#include "cachelib/common/AtomicCounter.h"
 #include "cachelib/navy/common/Buffer.h"
 
 namespace facebook {
 namespace cachelib {
+namespace util {
+class CounterVisitor;
+}
 namespace navy {
 
-// Checksum (and fused copy+checksum) helpers that can offload to Intel DSA
-// via the DTO library when built with CACHELIB_BUILD_WITH_DTO. Without DTO
-// support (or when DSA is unavailable at runtime), they run equivalent
-// software implementations. In all cases they return raw CRC-32C of @src
-// (seed 0, no final inversion), matching
-// checksum(src, ChecksumType::Crc32c).
+enum class OffloadOutcome : uint8_t {
+  OFFLOADED,
+  BELOW_MIN,
+  SUBMIT_FALLBACK,
+  COMPLETION_FALLBACK,
+};
 
-// A single asynchronous checksum or fused copy+checksum operation.
+class OffloadStats {
+ public:
+  void record(OffloadOutcome outcome, size_t bytes) {
+    ops_[*magic_enum::enum_index(outcome)].inc();
+    if (outcome == OffloadOutcome::OFFLOADED) {
+      offloadedBytes_.add(bytes);
+    }
+  }
+
+  void getCounters(const util::CounterVisitor& visitor,
+                   folly::StringPiece prefix,
+                   bool hasSizeCutoff = true) const;
+
+ private:
+  std::array<TLCounter, magic_enum::enum_count<OffloadOutcome>()> ops_;
+  TLCounter offloadedBytes_;
+};
+
+// How AsyncChecksumOp::wait() waits for the device. kSpinOrYield yields to
+// ready fibers, otherwise pause-polls. kSleep suspends EventBase-backed fibers
+// on a microsecond timer, or sleeps the thread off fibers. Other fiber loop
+// controllers and timer resource failures use the fiber timer's resolution.
+// Wakeups can be delayed by scheduling. kSleep suits latency-insensitive flush
+// copies.
+enum class LargeCopyWait : uint8_t { kSpinOrYield, kSleep };
+
+// A single asynchronous checksum, fused copy+checksum, or plain copy.
 // submit*() enqueues the operation on DSA and returns immediately (or runs
 // it synchronously on the CPU when offload is unavailable); wait() completes
-// it. While the accelerator works, wait() yields the calling fiber (when
-// running on one, e.g. on a NavyThread) so other requests can execute on
-// this thread — this is what makes the offload truly asynchronous. Off
-// fibers it polls with a CPU pause.
+// it. While the accelerator works, wait() yields or suspends the calling
+// fiber (e.g. on a NavyThread) so other requests can execute on this thread.
+// Off fibers it pause-polls or sleeps according to the wait policy.
 //
 // The object is not copyable or movable: the device holds a pointer into
 // its storage while the operation is in flight. Each submit must be paired
@@ -67,8 +99,14 @@ class AsyncChecksumOp {
   // a bloom filter) but must not be modified until wait() returns.
   void submitChecksum(BufferView src);
 
-  // Completes the operation and returns raw CRC-32C.
-  uint32_t wait();
+  // Plain copy of @src to @dest as a DSA Memory Move (no checksum); wait()
+  // returns 0. Same destination contract as submitCopyAndChecksum.
+  void submitCopy(uint8_t* dest, BufferView src, bool cacheControl);
+
+  // Completes the operation and returns raw CRC-32C (seed 0, no final
+  // inversion, matching checksum(src, ChecksumType::Crc32c)), or 0 for copy.
+  uint32_t wait(LargeCopyWait policy = LargeCopyWait::kSpinOrYield,
+                uint32_t sleepPollUs = 200);
 
   // True iff the most recently waited operation was executed by the
   // accelerator. False when it ran on the CPU: submission refused (DTO size
@@ -77,19 +115,32 @@ class AsyncChecksumOp {
   // failing one - both return the correct checksum.
   bool completedOnDevice() const { return onDevice_; }
 
+  // Result of the most recent operation after wait(). Size skips are accounted
+  // for by callers and never reach this helper.
+  OffloadOutcome outcome() const {
+    if (onDevice_) {
+      return OffloadOutcome::OFFLOADED;
+    }
+    return submitted_ ? OffloadOutcome::COMPLETION_FALLBACK
+                      : OffloadOutcome::SUBMIT_FALLBACK;
+  }
+
  private:
   enum class State : uint8_t { kIdle, kCpuDone, kDsaPending, kWaiting };
-  // What the submitted operation computes: a checksum only or a fused
-  // copy plus checksum.
-  enum class Kind : uint8_t { kCrc, kCopyCrc };
+  // What the submitted operation computes: a checksum only, a fused copy
+  // plus checksum, or a plain copy.
+  enum class Kind : uint8_t { kCrc, kCopyCrc, kCopy };
 
   void submitImpl(Kind kind, uint8_t* dest, BufferView src, bool cacheControl);
   uint32_t computeCpuResult() const;
-  uint32_t waitImpl(bool allowFiberYield);
+  uint32_t waitImpl(bool allowFiberYield,
+                    LargeCopyWait policy = LargeCopyWait::kSpinOrYield,
+                    uint32_t sleepPollUs = 0);
 
   State state_{State::kIdle};
   Kind kind_{Kind::kCrc};
   bool onDevice_{false};
+  bool submitted_{false};
   uint32_t crc_{0};
   [[maybe_unused]] uint8_t* dest_{nullptr};
   BufferView src_;
@@ -107,40 +158,20 @@ bool checksumOffloadSupported();
 // enable offload only if this returns true.
 bool checksumOffloadSelfCheck();
 
-// Copies @src to @dest and returns raw CRC-32C of @src, as a single fused
-// DSA "Memory Copy with CRC Generation" operation when available. The copy
-// lands toward the CPU cache (cache control) since such destinations are
-// typically read again soon.
-// @cacheControl steers the copy output toward the CPU cache; keep it on when
-// the destination is read again by the CPU soon (in-memory lookup hits, a CPU
-// flush copy), off when the next reader is a DMA engine.
-//
-// The @overlap callback is invoked exactly once after submission. Use it for
-// CPU work that can proceed while the accelerator operates. It may read the
-// source range but must not write it, and must not access the destination
-// range at all.
-// Note: when the operation falls back to software (non-DTO build, or DSA
-// submission failure), the copy+checksum completes synchronously inside the
-// submit step, so @overlap runs after the operation rather than overlapping
-// it — the callback's constraints above still apply either way.
-uint32_t copyAndChecksum(uint8_t* dest,
-                         BufferView src,
-                         folly::FunctionRef<void()> overlap,
-                         bool cacheControl = true);
-
-// Returns raw CRC-32C of @src, computed by DSA when available.
-// @overlap runs once after submission and may read @src but must not modify it.
-// With CPU fallback, it runs after the checksum completes.
-uint32_t checksumWithOverlap(BufferView src,
-                             folly::FunctionRef<void()> overlap);
+// Runtime check that a @size-byte DSA copy completes on the device and is
+// faithful; false when built without DTO or when DSA is unusable. Callers
+// should enable copy offload only if true. DTO does not submit copies larger
+// than the work queue's max_transfer_size and runs them on the CPU instead, so
+// pass the size whose offload you want to confirm: a smaller probe can pass
+// while the caller's copies never reach the device.
+bool copyOffloadSelfCheck(size_t size = 1024 * 1024);
 
 // Diagnostics for checksum waits: cumulative fiber yields and
 // pause-polls across all calls (process-wide).
 struct CopyLargeWaitStats {
   uint64_t yields{0};
   uint64_t polls{0};
-  uint64_t sleeps{0}; // waits that parked the thread (DTO blocking wait or
-                      // nanosleep)
+  uint64_t sleeps{0}; // timed fiber suspensions or blocking thread waits
   uint64_t calls{0};
   uint64_t submitUs{0};  // time in submit (descriptor build + ENQCMD)
   uint64_t waitUs{0};    // time waiting for completion
